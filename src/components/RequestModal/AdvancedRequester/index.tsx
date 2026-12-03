@@ -408,12 +408,14 @@ const AdvancedRequester = ({
     );
   }
 
+  const canChooseProfile = !is4k && (serverData?.profiles.length ?? 0) > 1;
+
   if (
     (!data ||
       selectedServer === null ||
       (data.filter((server) => server.is4k === is4k).length < 2 &&
         (!serverData ||
-          (serverData.profiles.length < 2 &&
+          (!canChooseProfile &&
             serverData.rootFolders.length < 2 &&
             (serverData.languageProfiles ?? []).length < 2 &&
             !serverData.tags?.length)))) &&
@@ -460,9 +462,7 @@ const AdvancedRequester = ({
                 </select>
               </div>
             )}
-            {(isValidating ||
-              !serverData ||
-              serverData.profiles.length > 1) && (
+            {!is4k && (isValidating || !serverData || canChooseProfile) && (
               <div className="mb-3 w-full flex-shrink-0 flex-grow last:pr-0 md:w-1/4 md:pr-4">
                 <label htmlFor="profile">
                   {intl.formatMessage(messages.qualityprofile)}
