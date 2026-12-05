@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { before, beforeEach, describe, it } from 'node:test';
 
 import RadarrAPI, { type RadarrMovie } from '@server/api/servarr/radarr';
+import SonarrAPI from '@server/api/servarr/sonarr';
+import TheMovieDb from '@server/api/themoviedb';
 import { MediaStatus, MediaType } from '@server/constants/media';
 import { getRepository } from '@server/datasource';
 import Media from '@server/entity/Media';
@@ -175,6 +177,78 @@ describe('GET /media', () => {
 });
 
 describe('DELETE /media/:id/file', () => {
+  for (const mediaType of [MediaType.MOVIE, MediaType.TV]) {
+    it(`deletes a ${mediaType} from server 0 when it is not the default`, async (t) => {
+      const settings = getSettings();
+      const serverZero = {
+        ...settings.radarr[0],
+        id: 0,
+        name: 'Server 0',
+        port: 7000,
+        isDefault: false,
+      };
+      const destinations: string[] = [];
+      const recordDeletion = async function (this: {
+        axios: { defaults: { baseURL?: string } };
+      }) {
+        destinations.push(this.axios.defaults.baseURL ?? '');
+      };
+
+      if (mediaType === MediaType.MOVIE) {
+        settings.radarr.push(serverZero);
+        t.mock.method(RadarrAPI.prototype, 'getMovieByTmdbId', async () => ({
+          id: 77,
+          title: 'Test Movie',
+        }));
+        t.mock.method(RadarrAPI.prototype, 'deleteMovieById', recordDeletion);
+      } else {
+        const priorSonarr = settings.sonarr;
+        t.after(() => {
+          settings.sonarr = priorSonarr;
+          Reflect.deleteProperty(TheMovieDb.prototype, 'getTvShow');
+        });
+        const sonarrZero = {
+          ...serverZero,
+          seriesType: 'standard',
+          animeSeriesType: 'anime',
+          enableSeasonFolders: true,
+          monitorNewItems: 'all',
+        } as const;
+        settings.sonarr = [
+          sonarrZero,
+          { ...sonarrZero, id: 1, port: 7001, isDefault: true },
+        ];
+        Object.defineProperty(TheMovieDb.prototype, 'getTvShow', {
+          get: () => async () => ({ external_ids: { tvdb_id: 1 } }),
+          set() {},
+          configurable: true,
+        });
+        t.mock.method(SonarrAPI.prototype, 'getSeriesByTvdbId', async () => ({
+          id: 77,
+          title: 'Test Series',
+        }));
+        t.mock.method(SonarrAPI.prototype, 'getEpisodes', async () => []);
+        t.mock.method(SonarrAPI.prototype, 'deleteSeriesById', recordDeletion);
+      }
+      t.mock.method(PushoverAgent.prototype, 'send', async () => true);
+
+      const media = await getRepository(Media).save(
+        new Media({
+          mediaType,
+          tmdbId: 12345,
+          status: MediaStatus.AVAILABLE,
+          status4k: MediaStatus.UNKNOWN,
+          serviceId: 0,
+        })
+      );
+      const agent = await loginAsAdmin();
+      const res = await agent.delete(`/media/${media.id}/file`);
+
+      assert.strictEqual(res.status, 204);
+      assert.deepStrictEqual(destinations, ['http://127.0.0.1:7000/api/v3']);
+    });
+  }
+
   it('audits the destructive removal and sends one owner-routed Pushover', async (t) => {
     const media = await getRepository(Media).save(
       new Media({
