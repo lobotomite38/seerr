@@ -5,6 +5,7 @@ import { Notification } from '@server/lib/notifications';
 import PushoverAgent from '@server/lib/notifications/agents/pushover';
 import type { AxiosInstance } from 'axios';
 import SonarrAPI, {
+  SonarrMissingSeasonsError,
   type AddSeriesOptions,
   type SonarrSeason,
   type SonarrSeries,
@@ -101,6 +102,7 @@ const configureApi = ({
   });
   const commands: RequestBody[] = [];
   const seriesPosts: RequestBody[] = [];
+  const seriesPuts: RequestBody[] = [];
   let refreshedSeriesRequestCount = 0;
 
   const axios: MockAxios = {
@@ -127,6 +129,7 @@ const configureApi = ({
     },
     put: async (url, body) => {
       if (url === '/series') {
+        seriesPuts.push(structuredClone(body as RequestBody));
         return { data: body };
       }
       if (url === '/episode/monitor') {
@@ -159,7 +162,7 @@ const configureApi = ({
 
   (api as unknown as { axios: MockAxios }).axios = axios;
 
-  return { api, commands, seriesPosts };
+  return { api, commands, seriesPosts, seriesPuts };
 };
 
 describe('SonarrAPI.addSeries', () => {
@@ -420,6 +423,144 @@ describe('SonarrAPI.addSeries', () => {
       searchForMissingEpisodes: false,
     });
     assert.deepEqual(commands, []);
+  });
+
+  it('rejects after updating and searching only the seasons Sonarr has', async () => {
+    const { api, commands, seriesPuts } = configureApi({
+      lookupSeries: buildSeries({
+        seasons: [season(1, { episodeCount: 10, episodeFileCount: 0 })],
+      }),
+    });
+
+    await assert.rejects(
+      () => api.addSeries(buildOptions({ seasons: [1, 2] })),
+      (e: unknown) => {
+        assert.ok(e instanceof SonarrMissingSeasonsError);
+        assert.match(e.message, /seasons 2 of/);
+        assert.strictEqual(e.series?.id, 47);
+        return true;
+      }
+    );
+
+    assert.equal(seriesPuts.length, 1);
+    assert.deepEqual(
+      (seriesPuts[0].seasons as SonarrSeason[]).map((s) => ({
+        seasonNumber: s.seasonNumber,
+        monitored: s.monitored,
+      })),
+      [{ seasonNumber: 1, monitored: true }]
+    );
+    assert.deepEqual(commands, [
+      { name: 'SeasonSearch', seriesId: 47, seasonNumber: 1 },
+    ]);
+  });
+
+  it('rejects after adding a new series and searches only the seasons Sonarr has', async () => {
+    const createdSeries = buildSeries({
+      seasons: [
+        { ...season(1), monitored: true },
+        { ...season(3), monitored: false },
+      ],
+    });
+    const refreshedSeries = buildSeries({
+      seasons: [
+        {
+          ...season(1, { episodeCount: 10, episodeFileCount: 0 }),
+          monitored: true,
+        },
+        { ...season(3), monitored: false },
+      ],
+    });
+    const { api, commands, seriesPosts } = configureApi({
+      lookupSeries: buildSeries({
+        id: undefined,
+        seasons: [
+          { ...season(1), monitored: true },
+          { ...season(3), monitored: true },
+        ],
+      }),
+      createdSeries,
+      refreshedSeries,
+    });
+
+    await assert.rejects(
+      () => api.addSeries(buildOptions({ seasons: [1, 2] })),
+      (e: unknown) => {
+        assert.ok(e instanceof SonarrMissingSeasonsError);
+        assert.match(e.message, /seasons 2 of/);
+        assert.strictEqual(e.series?.id, 47);
+        return true;
+      }
+    );
+
+    assert.equal(seriesPosts.length, 1);
+    assert.deepEqual(seriesPosts[0].addOptions, {
+      ignoreEpisodesWithFiles: true,
+      searchForMissingEpisodes: false,
+    });
+    assert.deepEqual(seriesPosts[0].seasons, [
+      { seasonNumber: 1, monitored: true },
+      { seasonNumber: 3, monitored: false },
+    ]);
+    assert.deepEqual(commands, [
+      { name: 'SeasonSearch', seriesId: 47, seasonNumber: 1 },
+    ]);
+  });
+
+  it('leaves Sonarr untouched when it has none of the requested seasons', async () => {
+    const { api, commands, seriesPosts, seriesPuts } = configureApi({
+      lookupSeries: buildSeries({
+        seasons: [{ ...season(3), monitored: true }],
+      }),
+    });
+
+    await assert.rejects(
+      () => api.addSeries(buildOptions({ seasons: [1, 2] })),
+      (e: unknown) => {
+        assert.ok(e instanceof SonarrMissingSeasonsError);
+        assert.match(e.message, /seasons 1, 2 of/);
+        assert.strictEqual(e.series, undefined);
+        return true;
+      }
+    );
+
+    assert.equal(seriesPuts.length, 0);
+    assert.equal(seriesPosts.length, 0);
+    assert.equal(commands.length, 0);
+  });
+
+  it('monitors the season on a retry once Sonarr has it', async () => {
+    const lookupSeries = buildSeries({
+      seasons: [season(1, { episodeCount: 10, episodeFileCount: 0 })],
+    });
+    const { api, commands, seriesPuts } = configureApi({ lookupSeries });
+
+    await assert.rejects(
+      () => api.addSeries(buildOptions({ seasons: [1, 2] })),
+      SonarrMissingSeasonsError
+    );
+
+    lookupSeries.seasons.push(
+      season(2, { episodeCount: 10, episodeFileCount: 0 })
+    );
+    await api.addSeries(buildOptions({ seasons: [1, 2] }));
+
+    assert.equal(seriesPuts.length, 2);
+    assert.deepEqual(
+      (seriesPuts[1].seasons as SonarrSeason[]).map((s) => ({
+        seasonNumber: s.seasonNumber,
+        monitored: s.monitored,
+      })),
+      [
+        { seasonNumber: 1, monitored: true },
+        { seasonNumber: 2, monitored: true },
+      ]
+    );
+    assert.deepEqual(commands, [
+      { name: 'SeasonSearch', seriesId: 47, seasonNumber: 1 },
+      { name: 'SeasonSearch', seriesId: 47, seasonNumber: 1 },
+      { name: 'SeasonSearch', seriesId: 47, seasonNumber: 2 },
+    ]);
   });
 });
 

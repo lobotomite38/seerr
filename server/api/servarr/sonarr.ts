@@ -117,6 +117,18 @@ export interface LanguageProfile {
   name: string;
 }
 
+export class SonarrMissingSeasonsError extends Error {
+  constructor(
+    missingSeasons: number[],
+    title: string,
+    public readonly series?: SonarrSeries
+  ) {
+    super(
+      `Sonarr does not have seasons ${missingSeasons.join(', ')} of ${title}`
+    );
+  }
+}
+
 class SonarrAPI extends ServarrBase<{
   seriesId: number;
   episodeId: number;
@@ -254,6 +266,23 @@ class SonarrAPI extends ServarrBase<{
     try {
       const series = await this.getSeriesByTvdbId(options.tvdbid);
 
+      const missingSeasons = options.seasons.filter(
+        (seasonNumber) =>
+          !series.seasons.some((season) => season.seasonNumber === seasonNumber)
+      );
+
+      // With none of the seasons to apply, an update would only search unrelated ones
+      if (
+        missingSeasons.length > 0 &&
+        missingSeasons.length === options.seasons.length
+      ) {
+        throw new SonarrMissingSeasonsError(missingSeasons, series.title);
+      }
+
+      const availableRequestedSeasons = options.seasons.filter(
+        (seasonNumber) => !missingSeasons.includes(seasonNumber)
+      );
+
       // If the series already exists, we will simply just update it
       if (series.id) {
         series.monitored = options.monitored ?? series.monitored;
@@ -310,7 +339,15 @@ class SonarrAPI extends ServarrBase<{
           if (options.searchNow) {
             await this.searchRequestedSeasons(
               newSeriesResponse.data,
-              options.seasons
+              availableRequestedSeasons
+            );
+          }
+
+          if (missingSeasons.length > 0) {
+            throw new SonarrMissingSeasonsError(
+              missingSeasons,
+              series.title,
+              newSeriesResponse.data
             );
           }
 
@@ -364,9 +401,12 @@ class SonarrAPI extends ServarrBase<{
         if (options.searchNow) {
           const refreshedSeries = await this.waitForNewSeriesRefresh(
             createdSeriesResponse.data,
-            options.seasons
+            availableRequestedSeasons
           );
-          await this.searchRequestedSeasons(refreshedSeries, options.seasons);
+          await this.searchRequestedSeasons(
+            refreshedSeries,
+            availableRequestedSeasons
+          );
         }
       } else {
         logger.error('Failed to add series to Sonarr', {
@@ -374,6 +414,14 @@ class SonarrAPI extends ServarrBase<{
           options,
         });
         throw new Error('Failed to add series to Sonarr');
+      }
+
+      if (missingSeasons.length > 0) {
+        throw new SonarrMissingSeasonsError(
+          missingSeasons,
+          series.title,
+          createdSeriesResponse.data
+        );
       }
 
       return createdSeriesResponse.data;
@@ -384,6 +432,11 @@ class SonarrAPI extends ServarrBase<{
         options,
         response: e?.response?.data,
       });
+
+      if (e instanceof SonarrMissingSeasonsError) {
+        throw e;
+      }
+
       throw new Error('Failed to add series', { cause: e });
     }
   }

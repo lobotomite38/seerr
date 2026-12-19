@@ -2,12 +2,16 @@ import assert from 'node:assert/strict';
 import { afterEach, before, beforeEach, describe, it, mock } from 'node:test';
 
 import RadarrAPI, { type RadarrMovie } from '@server/api/servarr/radarr';
-import SonarrAPI, { type SonarrSeries } from '@server/api/servarr/sonarr';
+import SonarrAPI, {
+  type AddSeriesOptions,
+  type SonarrSeries,
+} from '@server/api/servarr/sonarr';
 import TheMovieDb from '@server/api/themoviedb';
 import type {
   TmdbMovieDetails,
   TmdbTvDetails,
 } from '@server/api/themoviedb/interfaces';
+import Tvdb from '@server/api/tvdb';
 import {
   MediaRequestStatus,
   MediaStatus,
@@ -24,7 +28,7 @@ import notificationManager, { Notification } from '@server/lib/notifications';
 import PushoverAgent from '@server/lib/notifications/agents/pushover';
 import { Permission } from '@server/lib/permissions';
 import type { RadarrSettings, SonarrSettings } from '@server/lib/settings';
-import { getSettings } from '@server/lib/settings';
+import { MetadataProviderType, getSettings } from '@server/lib/settings';
 import { checkUser } from '@server/middleware/auth';
 import { MediaRequestSubscriber } from '@server/subscriber/MediaRequestSubscriber';
 import { setupTestDb } from '@server/test/db';
@@ -32,6 +36,7 @@ import {
   assertNoCredentials,
   seedUserSettings,
 } from '@server/test/userSettings';
+import axios from 'axios';
 import type { Express } from 'express';
 import express from 'express';
 import session from 'express-session';
@@ -65,7 +70,7 @@ Object.defineProperty(TheMovieDb.prototype, 'getMovie', {
   configurable: true,
 });
 
-const getTvShowImpl: (args: {
+let getTvShowImpl: (args: {
   tvId: number;
   language?: string;
 }) => Promise<TmdbTvDetails> = async ({ tvId }) => fakeTmdbShow(tvId);
@@ -88,6 +93,9 @@ function fakeTmdbMovie(tmdbId: number): TmdbMovieDetails {
     external_ids: {},
   } as unknown as TmdbMovieDetails;
 }
+
+const EMPTY_SEASON = 6;
+const OTHER_EMPTY_SEASON = 7;
 
 function fakeTmdbShow(tmdbId: number): TmdbTvDetails {
   return {
@@ -113,6 +121,16 @@ function fakeTmdbShow(tmdbId: number): TmdbTvDetails {
         name: 'Season 2',
         overview: '',
       },
+      ...[3, 4, 5].map((season_number) => ({
+        id: season_number,
+        season_number,
+        air_date: '2020-01-01',
+        episode_count: 10,
+        name: `Season ${season_number}`,
+        overview: '',
+      })),
+      { season_number: EMPTY_SEASON, episode_count: 0 },
+      { season_number: OTHER_EMPTY_SEASON, episode_count: 0 },
     ],
   } as unknown as TmdbTvDetails;
 }
@@ -943,6 +961,166 @@ describe('PUT /request/:requestId (season availability)', () => {
     assert.strictEqual(res.status, 202);
   });
 
+  it('does not add a season with no episodes on TMDB', async () => {
+    const requestRepo = getRepository(MediaRequest);
+    const requester = await seedUser('demo@seerr.dev');
+    const mediaRequest = await seedTvRequest(requester, [1]);
+
+    const agent = await loginAs('demo@seerr.dev', 'test1234');
+    const res = await agent.put(`/request/${mediaRequest.id}`).send({
+      mediaType: MediaType.TV,
+      seasons: [1, EMPTY_SEASON],
+    });
+
+    assert.strictEqual(res.status, 200);
+
+    const saved = await requestRepo.findOneOrFail({
+      where: { id: mediaRequest.id },
+    });
+    assert.deepStrictEqual(
+      saved.seasons.map((s) => s.seasonNumber),
+      [1]
+    );
+  });
+
+  it('returns 202 when the only requested season has no episodes', async () => {
+    const requestRepo = getRepository(MediaRequest);
+    const requester = await seedUser('demo@seerr.dev');
+    const mediaRequest = await seedTvRequest(requester, [1]);
+
+    const agent = await loginAs('demo@seerr.dev', 'test1234');
+    const res = await agent.put(`/request/${mediaRequest.id}`).send({
+      mediaType: MediaType.TV,
+      seasons: [EMPTY_SEASON],
+    });
+
+    assert.strictEqual(res.status, 202);
+
+    const saved = await requestRepo.findOneOrFail({
+      where: { id: mediaRequest.id },
+    });
+    assert.deepStrictEqual(
+      saved.seasons.map((s) => s.seasonNumber),
+      [1]
+    );
+  });
+
+  it('leaves seasons on the request alone without fetching the show', async (t) => {
+    const requestRepo = getRepository(MediaRequest);
+    const requester = await seedUser('demo@seerr.dev');
+    const mediaRequest = await seedTvRequest(requester, [1, 2, EMPTY_SEASON]);
+
+    const realGetTvShow = getTvShowImpl;
+    const fetchShow = t.mock.fn(async (): Promise<TmdbTvDetails> => {
+      throw new Error('TMDB unavailable');
+    });
+    getTvShowImpl = fetchShow;
+    t.after(() => {
+      getTvShowImpl = realGetTvShow;
+    });
+
+    const agent = await loginAs('demo@seerr.dev', 'test1234');
+    const res = await agent.put(`/request/${mediaRequest.id}`).send({
+      mediaType: MediaType.TV,
+      seasons: [1, EMPTY_SEASON],
+    });
+
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(fetchShow.mock.callCount(), 0);
+
+    const saved = await requestRepo.findOneOrFail({
+      where: { id: mediaRequest.id },
+    });
+    assert.deepStrictEqual(
+      saved.seasons.map((s) => s.seasonNumber).sort((a, b) => a - b),
+      [1, EMPTY_SEASON]
+    );
+  });
+
+  it('saves other changes to a request holding only a season with no episodes', async () => {
+    const requestRepo = getRepository(MediaRequest);
+    const requester = await seedUser('demo@seerr.dev', {
+      permissions: Permission.REQUEST | Permission.REQUEST_ADVANCED,
+    });
+    const mediaRequest = await seedTvRequest(requester, [EMPTY_SEASON]);
+
+    const agent = await loginAs('demo@seerr.dev', 'test1234');
+    const res = await agent.put(`/request/${mediaRequest.id}`).send({
+      mediaType: MediaType.TV,
+      seasons: [EMPTY_SEASON],
+      serverId: 3,
+    });
+
+    assert.strictEqual(res.status, 200);
+
+    const saved = await requestRepo.findOneOrFail({
+      where: { id: mediaRequest.id },
+    });
+    assert.deepStrictEqual(
+      saved.seasons.map((s) => s.seasonNumber),
+      [EMPTY_SEASON]
+    );
+    assert.strictEqual(saved.serverId, 3);
+  });
+
+  it('drops an added season with no episodes but keeps one already held', async () => {
+    const requestRepo = getRepository(MediaRequest);
+    const requester = await seedUser('demo@seerr.dev');
+    const mediaRequest = await seedTvRequest(requester, [1, EMPTY_SEASON]);
+
+    const agent = await loginAs('demo@seerr.dev', 'test1234');
+    const res = await agent.put(`/request/${mediaRequest.id}`).send({
+      mediaType: MediaType.TV,
+      seasons: [1, 2, EMPTY_SEASON, OTHER_EMPTY_SEASON],
+    });
+
+    assert.strictEqual(res.status, 200);
+
+    const saved = await requestRepo.findOneOrFail({
+      where: { id: mediaRequest.id },
+    });
+    assert.deepStrictEqual(
+      saved.seasons.map((s) => s.seasonNumber).sort((a, b) => a - b),
+      [1, 2, EMPTY_SEASON]
+    );
+  });
+
+  it('adds a season only the TVDB provider has', async (t) => {
+    const requestRepo = getRepository(MediaRequest);
+    const requester = await seedUser('demo@seerr.dev');
+    const mediaRequest = await seedTvRequest(requester, [1]);
+
+    const { metadataSettings } = getSettings();
+    metadataSettings.tv = MetadataProviderType.TVDB;
+    t.after(() => {
+      metadataSettings.tv = MetadataProviderType.TMDB;
+    });
+    t.mock.method(Tvdb, 'getInstance', async () => ({
+      getTvShow: async () => ({
+        seasons: [
+          { season_number: 1, episode_count: 10 },
+          { season_number: 8, episode_count: 10 },
+        ],
+      }),
+    }));
+
+    const agent = await loginAs('demo@seerr.dev', 'test1234');
+    const res = await agent.put(`/request/${mediaRequest.id}`).send({
+      mediaType: MediaType.TV,
+      seasons: [1, 8],
+    });
+
+    assert.strictEqual(res.status, 200);
+
+    const saved = await requestRepo.findOneOrFail({
+      where: { id: mediaRequest.id },
+    });
+    assert.deepStrictEqual(
+      saved.seasons.map((s) => s.seasonNumber).sort((a, b) => a - b),
+      [1, 8]
+    );
+  });
+
   it('keeps the seasons it already holds once they are available', async () => {
     const requestRepo = getRepository(MediaRequest);
     const owner = await seedUser('demo@seerr.dev', {
@@ -1393,6 +1571,173 @@ describe('POST /request/:requestId/:status', () => {
 
     const persisted = await repo.findOneOrFail({ where: { id: declined.id } });
     assert.strictEqual(persisted.status, MediaRequestStatus.DECLINED);
+  });
+});
+
+describe('POST /request/:requestId/approve, season missing from Sonarr', () => {
+  async function waitForNotification(type: Notification) {
+    for (let attempt = 0; attempt < 300; attempt++) {
+      if (
+        sendNotificationMock.calls.some(
+          (call) => (call.arguments as unknown[])[2] === type
+        )
+      ) {
+        return;
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    assert.fail('notification was never sent');
+  }
+
+  it('links the series Sonarr added and still fails the request', async (t) => {
+    const requester = await seedUser('demo@seerr.dev');
+    const mediaRequest = await seedTvRequest(requester, [1, 2]);
+    mediaRequest.media.tvdbId = 454109;
+    await getRepository(Media).save(mediaRequest.media);
+
+    configureSonarr([{}]);
+    t.after(() => configureSonarr([]));
+    t.mock.method(SonarrAPI.prototype, 'getSeriesByTvdbId', async () => ({
+      title: 'Test Show',
+      seasons: [{ seasonNumber: 1, monitored: true }],
+    }));
+    t.mock.method(SonarrAPI.prototype, 'getSeriesById', async () => ({
+      id: 9,
+      title: 'Test Show',
+      titleSlug: 'test-show',
+      seasons: [
+        {
+          seasonNumber: 1,
+          monitored: true,
+          statistics: {
+            episodeCount: 10,
+            totalEpisodeCount: 10,
+            episodeFileCount: 0,
+            sizeOnDisk: 0,
+            percentOfEpisodes: 0,
+          },
+        },
+      ],
+    }));
+    t.mock.method(axios.Axios.prototype, 'post', async () => ({
+      data: { id: 9, title: 'Test Show', titleSlug: 'test-show' },
+    }));
+
+    const admin = await loginAs('admin@seerr.dev', 'test1234');
+    const res = await admin.post(`/request/${mediaRequest.id}/approve`);
+
+    assert.strictEqual(res.status, 200);
+    await waitForNotification(Notification.MEDIA_FAILED);
+
+    const media = await getRepository(Media).findOneOrFail({
+      where: { id: mediaRequest.media.id },
+    });
+    assert.strictEqual(media.serviceId, 0);
+    assert.strictEqual(media.externalServiceId, 9);
+    assert.strictEqual(media.externalServiceSlug, 'test-show');
+
+    const failed = await getRepository(MediaRequest).findOneOrFail({
+      where: { id: mediaRequest.id },
+    });
+    assert.strictEqual(failed.status, MediaRequestStatus.FAILED);
+  });
+
+  it('sends the request to Sonarr on retry when a requested season has no row', async (t) => {
+    const requester = await seedUser('demo@seerr.dev');
+    const mediaRequest = await seedTvRequest(requester, [1, 2]);
+    mediaRequest.status = MediaRequestStatus.FAILED;
+    await getRepository(MediaRequest).save(mediaRequest);
+
+    // Sonarr never had season 2, so the scanner made no row for it
+    mediaRequest.media.tvdbId = 454109;
+    mediaRequest.media.status = MediaStatus.AVAILABLE;
+    mediaRequest.media.seasons = [
+      new Season({
+        seasonNumber: 1,
+        status: MediaStatus.AVAILABLE,
+        status4k: MediaStatus.UNKNOWN,
+      }),
+    ];
+    await getRepository(Media).save(mediaRequest.media);
+
+    configureSonarr([{}]);
+    t.after(() => configureSonarr([]));
+    const sentSeasons: number[][] = [];
+    t.mock.method(
+      SonarrAPI.prototype,
+      'addSeries',
+      async (options: AddSeriesOptions) => {
+        sentSeasons.push([...options.seasons].sort((a, b) => a - b));
+        return { id: 9, title: 'Test Show', titleSlug: 'test-show' };
+      }
+    );
+
+    const admin = await loginAs('admin@seerr.dev', 'test1234');
+    const res = await admin.post(`/request/${mediaRequest.id}/retry`);
+
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(sentSeasons, [[1, 2]]);
+
+    const retried = await getRepository(MediaRequest).findOneOrFail({
+      where: { id: mediaRequest.id },
+    });
+    assert.strictEqual(retried.status, MediaRequestStatus.APPROVED);
+  });
+
+  it('fails the request instead of deleting the series when there is no TVDB ID', async (t) => {
+    // Neither TMDB nor the media row has a TVDB ID
+    const realGetTvShow = getTvShowImpl;
+    getTvShowImpl = async ({ tvId }) => ({
+      ...fakeTmdbShow(tvId),
+      external_ids: {},
+    });
+    t.after(() => {
+      getTvShowImpl = realGetTvShow;
+    });
+    const media = await getRepository(Media).save(
+      new Media({
+        mediaType: MediaType.TV,
+        tmdbId: 67890,
+        status: MediaStatus.AVAILABLE,
+        status4k: MediaStatus.UNKNOWN,
+        seasons: [
+          new Season({
+            seasonNumber: 1,
+            status: MediaStatus.AVAILABLE,
+            status4k: MediaStatus.UNKNOWN,
+          }),
+        ],
+      })
+    );
+    const requester = await seedUser('demo@seerr.dev');
+    const otherRequester = await seedUser('admin@seerr.dev');
+    const mediaRequest = await seedTvRequest(requester, [1, 2]);
+    const otherRequest = await seedTvRequest(otherRequester, [3]);
+
+    configureSonarr([{}]);
+    t.after(() => configureSonarr([]));
+
+    const admin = await loginAs('admin@seerr.dev', 'test1234');
+    const res = await admin.post(`/request/${mediaRequest.id}/approve`);
+
+    assert.strictEqual(res.status, 200);
+    await waitForNotification(Notification.MEDIA_FAILED);
+
+    const failed = await getRepository(MediaRequest).findOneOrFail({
+      where: { id: mediaRequest.id },
+    });
+    assert.strictEqual(failed.status, MediaRequestStatus.FAILED);
+
+    const keptMedia = await getRepository(Media).findOneOrFail({
+      where: { id: media.id },
+    });
+    assert.strictEqual(keptMedia.status, MediaStatus.AVAILABLE);
+
+    await getRepository(MediaRequest).findOneOrFail({
+      where: { id: otherRequest.id },
+    });
   });
 });
 
