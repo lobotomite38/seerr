@@ -266,7 +266,9 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
     manager: EntityManager
   ): Promise<boolean> {
     const requestedSeasons =
-      entity.seasons?.map((season) => season.seasonNumber) ?? [];
+      entity.seasons
+        ?.filter((season) => season.status !== MediaRequestStatus.COMPLETED)
+        .map((season) => season.seasonNumber) ?? [];
 
     if (requestedSeasons.length === 0) {
       return false;
@@ -680,6 +682,18 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
       entity.type === MediaType.TV
     ) {
       try {
+        // Resending completed seasons makes Sonarr re-monitor and search deleted ones
+        if (
+          entity.seasons?.length > 0 &&
+          entity.seasons.every(
+            (season) => season.status === MediaRequestStatus.COMPLETED
+          )
+        ) {
+          entity.status = MediaRequestStatus.COMPLETED;
+          await manager.getRepository(MediaRequest).save(entity);
+          return true;
+        }
+
         const mediaRepository = manager.getRepository(Media);
         const settings = getSettings();
         if (settings.sonarr.length === 0 && !settings.sonarr[0]) {
@@ -901,13 +915,17 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
           }
         }
 
+        const requestedSeasons = entity.seasons
+          .filter((season) => season.status !== MediaRequestStatus.COMPLETED)
+          .map((season) => season.seasonNumber);
+
         const sonarrSeriesOptions: AddSeriesOptions = {
           profileId: qualityProfile,
           languageProfileId: languageProfile,
           rootFolderPath: rootFolder,
           title: series.name,
           tvdbid: tvdbId,
-          seasons: entity.seasons.map((season) => season.seasonNumber),
+          seasons: requestedSeasons,
           seasonFolder: sonarrSettings.enableSeasonFolders,
           seriesType,
           tags,
@@ -915,10 +933,7 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
           monitorNewItems: sonarrSettings.monitorNewItems,
           searchNow:
             !sonarrSettings.preventSearch &&
-            !shouldDeferFreshSeriesSearch(
-              series,
-              entity.seasons.map((season) => season.seasonNumber)
-            ),
+            !shouldDeferFreshSeriesSearch(series, requestedSeasons),
         };
 
         if (!sonarrSeriesOptions.searchNow && !sonarrSettings.preventSearch) {
@@ -1095,6 +1110,10 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
       const changedSeasons: Season[] = [];
 
       for (const requestedSeason of entity.seasons ?? []) {
+        if (requestedSeason.status === MediaRequestStatus.COMPLETED) {
+          continue;
+        }
+
         let mediaSeason = media.seasons.find(
           (season) => season.seasonNumber === requestedSeason.seasonNumber
         );
@@ -1220,6 +1239,10 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
       entity.status === MediaRequestStatus.APPROVED
     ) {
       for (const season of entity.seasons) {
+        if (season.status === MediaRequestStatus.COMPLETED) {
+          continue;
+        }
+
         season.status = MediaRequestStatus.APPROVED;
         await seasonRequestRepository.save(season);
       }
